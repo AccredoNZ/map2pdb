@@ -22,6 +22,7 @@ uses
   SysUtils,
   Forms,
   debug.info.log,
+  TestPEBinding in 'TestPEBinding.pas',
   TestFileReader in 'TestFileReader.pas',
   FileTestFramework in '..\DUnit\FileTestFramework.pas',
   TestFileWriter in 'TestFileWriter.pas';

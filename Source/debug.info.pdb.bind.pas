@@ -25,6 +25,74 @@ uses
   debug.info.pdb,
   debug.info.log;
 
+procedure ExpandHeaders(Stream: TStream; var FileHeader: TImageFileHeader;
+  var Sections: TArray<TImageSectionHeader>; var Directories: TArray<TImageDataDirectory>;
+  FileAlignment: Cardinal; var SizeOfHeaders: Cardinal; RequiredEnd: Int64);
+var
+  Buffer: array[0..65535] of Byte;
+begin
+  var FirstRaw := Stream.Size;
+  var FirstRVA := High(Cardinal);
+  for var Section in Sections do
+  begin
+    if (Section.PointerToRawData <> 0) then
+      FirstRaw := Min(FirstRaw, Int64(Section.PointerToRawData));
+    if (Section.VirtualAddress <> 0) then
+      FirstRVA := Min(FirstRVA, Section.VirtualAddress);
+  end;
+  if (RequiredEnd <= FirstRaw) then
+    Exit;
+
+  if (FileAlignment = 0) or ((FileAlignment and (FileAlignment-1)) <> 0) then
+    raise EStreamError.Create('Invalid PE file alignment');
+  var NewHeaders := (RequiredEnd + FileAlignment-1) and not Int64(FileAlignment-1);
+  if (NewHeaders > FirstRVA) or (SizeOfHeaders > FirstRaw) then
+    raise EStreamError.Create('Expanded PE headers would overlap section data');
+  var Growth := NewHeaders - FirstRaw;
+  if (Stream.Size + Growth > High(Cardinal)) then
+    raise EStreamError.Create('Expanded PE file exceeds 32-bit file offsets');
+
+  // RVAs stay unchanged; only fields containing file offsets move with the payload.
+  for var i := 0 to High(Sections) do
+  begin
+    if (Sections[i].PointerToRawData >= FirstRaw) then
+      Inc(Sections[i].PointerToRawData, Growth);
+    if (Sections[i].PointerToRelocations <> 0) and (Sections[i].PointerToRelocations >= FirstRaw) then
+      Inc(Sections[i].PointerToRelocations, Growth);
+    if (Sections[i].PointerToLinenumbers <> 0) and (Sections[i].PointerToLinenumbers >= FirstRaw) then
+      Inc(Sections[i].PointerToLinenumbers, Growth);
+  end;
+  if (FileHeader.PointerToSymbolTable <> 0) and (FileHeader.PointerToSymbolTable >= FirstRaw) then
+    Inc(FileHeader.PointerToSymbolTable, Growth);
+  // Unlike other data directories, the security directory contains a file offset.
+  if (Length(Directories) > IMAGE_DIRECTORY_ENTRY_SECURITY) and
+    (Directories[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress <> 0) and
+    (Directories[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress >= FirstRaw) then
+    Inc(Directories[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress, Growth);
+
+  var Position := Stream.Size;
+  Stream.Size := Stream.Size + Growth;
+  while (Position > FirstRaw) do
+  begin
+    var Count := Integer(Min(Int64(SizeOf(Buffer)), Position - FirstRaw));
+    Dec(Position, Count);
+    Stream.Position := Position;
+    Stream.ReadBuffer(Buffer, Count);
+    Stream.Position := Position + Growth;
+    Stream.WriteBuffer(Buffer, Count);
+  end;
+  FillChar(Buffer, SizeOf(Buffer), 0);
+  Stream.Position := FirstRaw;
+  var Remaining := Growth;
+  while (Remaining > 0) do
+  begin
+    var Count := Integer(Min(Int64(SizeOf(Buffer)), Remaining));
+    Stream.WriteBuffer(Buffer, Count);
+    Dec(Remaining, Count);
+  end;
+  SizeOfHeaders := NewHeaders;
+end;
+
 procedure PatchPE(const Filename, PdbFilename: string);
 
   function AlignTo(Value, Alignment: Cardinal): Cardinal;
@@ -152,7 +220,8 @@ begin
     var DebugVirtualAddress: Cardinal := DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
 
     // Get all the existing section headers.
-    var SectionHeaderOffset := Stream.Position;
+    var SectionTableOffset := Stream.Position;
+    var SectionHeaderOffset := SectionTableOffset;
     var SectionHeaders: TArray<TImageSectionHeader>;
     SetLength(SectionHeaders, FileHeader.NumberOfSections);
     if (FileHeader.NumberOfSections > 0) then
@@ -209,14 +278,16 @@ begin
       begin
         Logger.Info('- Adding .debug section.');
 
-        if (FileHeader.NumberOfSections > 0) then
-        begin
-          // Is there room in the section header list to add an entry?
-          // The space available is from the current position (end of the existing section list)
-          // to the first byte of the first section.
-          if (SectionHeaders[0].PointerToRawData - SectionHeaderOffset < SizeOf(TImageSectionHeader)) then
-            Logger.Error('There is no room left for an additional section header. Expansion has not been implemented');
-        end;
+        var RequiredHeaderEnd := SectionTableOffset + (Int64(FileHeader.NumberOfSections)+1) * SizeOf(TImageSectionHeader);
+        if (PE32Plus) then
+          ExpandHeaders(Stream, FileHeader, SectionHeaders, DataDirectory,
+            OptionalHeader64.FileAlignment, OptionalHeader64.SizeOfHeaders, RequiredHeaderEnd)
+        else
+          ExpandHeaders(Stream, FileHeader, SectionHeaders, DataDirectory,
+            OptionalHeader32.FileAlignment, OptionalHeader32.SizeOfHeaders, RequiredHeaderEnd);
+        Stream.Position := SectionTableOffset;
+        if (Length(SectionHeaders) > 0) then
+          Stream.WriteBuffer(SectionHeaders[0], Length(SectionHeaders) * SizeOf(TImageSectionHeader));
 
         // We will be adding the debug data to the end of the file.
         DebugOffset := Stream.Size;
@@ -269,6 +340,8 @@ begin
       // Update the existing section header or write a new one.
       Stream.Position := SectionHeaderOffset;
       Stream.WriteBuffer(SectionHeader, SizeOf(SectionHeader));
+      SetLength(SectionHeaders, FileHeader.NumberOfSections);
+      SectionHeaders[(SectionHeaderOffset-SectionTableOffset) div SizeOf(TImageSectionHeader)] := SectionHeader;
     end;
 
 
@@ -316,6 +389,17 @@ begin
     Stream.WriteBuffer(Zero, 1);
     Logger.Info('- PDB file name has been stored in debug data.');
 
+
+    var InitializedDataSize: UInt64 := 0;
+    for var Section in SectionHeaders do
+      if ((Section.Characteristics and IMAGE_SCN_CNT_INITIALIZED_DATA) <> 0) then
+        Inc(InitializedDataSize, Section.SizeOfRawData);
+    if (InitializedDataSize > High(Cardinal)) then
+      raise EStreamError.Create('PE initialized data exceeds 32-bit size');
+    if (PE32Plus) then
+      OptionalHeader64.SizeOfInitializedData := InitializedDataSize
+    else
+      OptionalHeader32.SizeOfInitializedData := InitializedDataSize;
 
     // Write updated headers...
     Stream.Seek(DosHeader._lfanew + SizeOf(Signature), soBeginning);
