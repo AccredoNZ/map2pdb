@@ -40,14 +40,16 @@ begin
     if (Section.VirtualAddress <> 0) then
       FirstRVA := Min(FirstRVA, Section.VirtualAddress);
   end;
-  if (RequiredEnd <= FirstRaw) then
-    Exit;
-
   if (FileAlignment = 0) or ((FileAlignment and (FileAlignment-1)) <> 0) then
     raise EStreamError.Create('Invalid PE file alignment');
   var NewHeaders := (RequiredEnd + FileAlignment-1) and not Int64(FileAlignment-1);
   if (NewHeaders > FirstRVA) or (SizeOfHeaders > FirstRaw) then
     raise EStreamError.Create('Expanded PE headers would overlap section data');
+  if (RequiredEnd <= FirstRaw) then
+  begin
+    SizeOfHeaders := Max(Int64(SizeOfHeaders), NewHeaders);
+    Exit;
+  end;
   var Growth := NewHeaders - FirstRaw;
   if (Stream.Size + Growth > High(Cardinal)) then
     raise EStreamError.Create('Expanded PE file exceeds 32-bit file offsets');
@@ -197,6 +199,12 @@ begin
     end;
 
 
+    var FileAlignment := OptionalHeader32.FileAlignment;
+    if (PE32Plus) then
+      FileAlignment := OptionalHeader64.FileAlignment;
+    if (FileAlignment = 0) or ((FileAlignment and (FileAlignment-1)) <> 0) then
+      Logger.Error('Invalid PE file alignment');
+
     (*
     ** Data directory
     *)
@@ -290,18 +298,16 @@ begin
           Stream.WriteBuffer(SectionHeaders[0], Length(SectionHeaders) * SizeOf(TImageSectionHeader));
 
         // We will be adding the debug data to the end of the file.
-        DebugOffset := Stream.Size;
+        DebugOffset := AlignTo(Stream.Size, FileAlignment);
 
         // Add a new section header
         Inc(FileHeader.NumberOfSections);
 
-        // When we add a new section we also need to update the image size
-        if (PE32Plus) then
-          Inc(OptionalHeader64.SizeOfImage, AlignTo(DebugSectionSize, OptionalHeader64.SectionAlignment))
-        else
-          Inc(OptionalHeader32.SizeOfImage, AlignTo(DebugSectionSize, OptionalHeader32.SectionAlignment));
       end else
+      begin
         Logger.Info('- Updating existing .debug section.');
+        DebugOffset := AlignTo(Stream.Size, FileAlignment);
+      end;
 
       var SectionHeader := Default(TImageSectionHeader);
       // Name: An 8-byte, null-padded UTF-8 encoded string. If the string is exactly 8 characters
@@ -323,7 +329,7 @@ begin
       // the remainder of the section is zero-filled. Because the SizeOfRawData field is rounded
       // but the VirtualSize field is not, it is possible for SizeOfRawData to be greater than
       // VirtualSize as well.
-      SectionHeader.SizeOfRawData := DebugSectionSize; // Loader doesn't seem to care about aligment, so we don't either
+      SectionHeader.SizeOfRawData := AlignTo(DebugSectionSize, FileAlignment);
       // VirtualSize: The total size of the section when loaded into memory. If this value is greater
       // than SizeOfRawData, the section is zero-padded.
       SectionHeader.Misc.VirtualSize := DebugSectionSize;
@@ -331,10 +337,17 @@ begin
       // For executable images, this must be a multiple of FileAlignment from the optional header.
       // When a section contains only uninitialized data, this field should be zero.
       // Offset in file of section data (i.e. debug directory)
-      SectionHeader.PointerToRawData := DebugOffset; // Unaligned; The loader doesn't care
+      SectionHeader.PointerToRawData := DebugOffset;
       // Characteristics: The flags that describe the characteristics of the section.
       SectionHeader.Characteristics := IMAGE_SCN_CNT_INITIALIZED_DATA or IMAGE_SCN_MEM_READ or IMAGE_SCN_MEM_DISCARDABLE;
 
+      if (PE32Plus) then
+        OptionalHeader64.SizeOfImage := Max(OptionalHeader64.SizeOfImage,
+          AlignTo(SectionHeader.VirtualAddress+SectionHeader.Misc.VirtualSize, OptionalHeader64.SectionAlignment))
+      else
+        OptionalHeader32.SizeOfImage := Max(OptionalHeader32.SizeOfImage,
+          AlignTo(SectionHeader.VirtualAddress+SectionHeader.Misc.VirtualSize, OptionalHeader32.SectionAlignment));
+      Stream.Size := Max(Stream.Size, Int64(DebugOffset)+SectionHeader.SizeOfRawData);
       DebugVirtualAddress := SectionHeader.VirtualAddress;
 
       // Update the existing section header or write a new one.
